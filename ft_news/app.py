@@ -599,6 +599,66 @@ def memoria_get(jugador_id: int, conn=Depends(_conn)):
             "alertas": alertas_j, "partidos": partidos_j, "busquedas": busquedas}
 
 
+@app.get("/news/noticias", dependencies=[Depends(_auth)])
+def noticias_todas(conn=Depends(_conn), desde_id: int = 0, limite: int = 500, desde: str = "", hasta: str = "",
+                   jugador_id: int = 0, internas: int = 1):
+    """18/12/2026 (Rubén: «FT_NEWS completo: acceder a todas las noticias, con fecha, hora, jugadores involucrados y
+    contenido completo»). Todas las noticias (eventos) de la memoria, en orden de id (incremental: desde_id = el último id
+    que ya tienes), con: fecha del hecho, fecha de publicación, hora en que entró, el jugador y los demás jugadores del
+    mismo artículo, categoría, dirección, naturaleza, nivel, estado, el resumen, la relevancia deportiva, el fragmento
+    original y el artículo (título, idioma, fragmento). internas=0 deja solo las publicadas (EXTERNO)."""
+    limite = max(1, min(int(limite or 500), 1000))
+    cond, args = ["e.id > ?"], [int(desde_id or 0)]
+    if desde:
+        cond.append("COALESCE(e.fecha_evento, e.creado_en) >= ?"); args.append(desde)
+    if hasta:
+        cond.append("COALESCE(e.fecha_evento, e.creado_en) <= ?"); args.append(hasta + "T23:59:59" if len(hasta) == 10 else hasta)
+    if jugador_id:
+        cond.append("e.jugador_id = ?"); args.append(int(jugador_id))
+    if not internas:
+        cond.append("e.articulo_id IS NOT NULL")
+    filas = [dict(r) for r in conn.execute(
+        "SELECT e.*, j.nombre AS jugador_nombre, j.pais AS jugador_pais, j.genero AS jugador_genero, "
+        "j.player_id_ftr AS jugador_player_id, a.titulo AS art_titulo, a.fecha_publicacion AS art_publicado, a.idioma AS art_idioma, "
+        "a.fragmento AS art_fragmento, a.url AS art_url, a.dominio AS art_dominio FROM news_evento e "
+        "JOIN news_jugador j ON j.id = e.jugador_id LEFT JOIN news_articulo a ON a.id = e.articulo_id "
+        f"WHERE {' AND '.join(cond)} ORDER BY e.id LIMIT ?", (*args, limite + 1)).fetchall()]
+    hay_mas = len(filas) > limite
+    filas = filas[:limite]
+    # los demás jugadores del mismo artículo («jugadores involucrados»)
+    arts = sorted({f["articulo_id"] for f in filas if f.get("articulo_id")})
+    otros: dict = {}
+    if arts:
+        for aid, nombre, pid in conn.execute(
+                f"SELECT e.articulo_id, j.nombre, j.player_id_ftr FROM news_evento e JOIN news_jugador j ON j.id = e.jugador_id "
+                f"WHERE e.articulo_id IN ({','.join('?' * len(arts))})", arts).fetchall():
+            otros.setdefault(aid, {})[nombre] = pid
+    out = []
+    for f in filas:
+        origen = f.get("origen") or ("EXTERNO" if f.get("articulo_id") else "INTERNO")
+        involucrados = [{"nombre": n, "player_id": pid} for n, pid in (otros.get(f.get("articulo_id")) or {}).items()]
+        if not any(x["nombre"] == f["jugador_nombre"] for x in involucrados):
+            involucrados.insert(0, {"nombre": f["jugador_nombre"], "player_id": f.get("jugador_player_id")})
+        out.append({
+            "id": f["id"], "entro_en": f.get("creado_en"), "actualizado_en": f.get("actualizado_en"),
+            "fecha_evento": f.get("fecha_evento"), "fecha_publicacion": f.get("fecha_publicacion") or f.get("art_publicado"),
+            "jugador": {"news_id": f["jugador_id"], "nombre": f["jugador_nombre"], "player_id": f.get("jugador_player_id"),
+                        "pais": f.get("jugador_pais"), "genero": f.get("jugador_genero")},
+            "jugadores_involucrados": involucrados,
+            "categoria": f.get("categoria"), "categoria_es": explicar.categoria_es(f.get("categoria")),
+            "direccion": f.get("direccion"), "naturaleza": f.get("naturaleza"), "nivel": f.get("nivel"), "origen": origen,
+            "estado": f.get("estado"), "estado_es": explicar.ESTADOS.get(f.get("estado"), f.get("estado")),
+            "vigente_hasta": f.get("vigente_hasta"),
+            "texto_simple": explicar.evento_simple(f, f["jugador_nombre"]),
+            "resumen": f.get("resumen_es"), "relevancia_deportiva": f.get("relevancia_deportiva"),
+            "fragmento_original": f.get("fragmento_original"),
+            "articulo": ({"titulo": f.get("art_titulo"), "idioma": f.get("art_idioma"), "fragmento": f.get("art_fragmento"),
+                          "url": f.get("art_url"), "dominio": f.get("art_dominio")} if f.get("articulo_id") else None),
+            "fuente": f.get("fuente"), "enlace": f.get("enlace")})
+    return {"noticias": out, "hay_mas": hay_mas, "siguiente_desde_id": out[-1]["id"] if out else int(desde_id or 0),
+            "generado_en": datetime.now(timezone.utc).isoformat()}
+
+
 @app.get("/news/alertas", dependencies=[Depends(_auth)])
 def alertas_get(conn=Depends(_conn), limite: int = 100, tipo: str = ""):
     """v5 panel de alertas: enviadas, pendientes, omitidas; motivo de selección,
